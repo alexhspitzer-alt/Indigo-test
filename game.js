@@ -32,6 +32,18 @@ const TUG_ID = "tug-1";
 const ARCWORKS_EXEC_NAME = "Arcworks Chief Executive Lewin";
 const THORNE_NAME = "Cmdr. Elias Thorne";
 const VENN_NAME = "Capt. Hadrik Venn";
+const PORT_AUTHORITY_BY_MOON = {
+  "Cat's Eye": "Port Marshal Celia Wren",
+  Corkscrew: THORNE_NAME,
+  Peltier: "Harbor Prefect Octavia Brindle",
+  Oxblood: "Dock Adjudicator Terek Halden",
+  Patch: "Pier Controller Zofia Krail",
+  "Onion Skin": "Port Factor Sable Orwick",
+  Shooter: "Berth Warden Kez Rourke",
+  Sulphide: "Dock Registrar Lysette Vorn",
+  Clambroth: "Harbor Officer Bram Caldus",
+  "End-of-Day": "Quay Auditor Odel Quince",
+};
 const PLAYER_NODE = "anchor_station";
 const CONSOLE_MESSAGE_GAP_MS = 750;
 const COMMAND_RESPONSE_DOTS_DELAY_MS = 750;
@@ -42,6 +54,39 @@ const OPERATING_COST_INTERVAL_SECONDS = 15;
 const OPERATING_COST_PER_SHIP_PER_INTERVAL =
   (OPERATING_COST_PER_SHIP_PER_MINUTE / 60) * OPERATING_COST_INTERVAL_SECONDS;
 const OPERATING_COST_REPORT_INTERVAL_SECONDS = 300;
+const DOCK_CONDITION_INITIAL_VALUE = 1000;
+const DOCK_CONDITION_ARRIVAL_DECREMENT = 2;
+const DOCK_CONDITION_DEPARTURE_DECREMENT = 1;
+const DOCK_HAZARD_SEVERITY_LABELS = {
+  1: "minor",
+  2: "moderate",
+  3: "serious",
+  4: "catastrophic",
+};
+const DOCK_HAZARD_ROLLS = [
+  { minDock: 950, chance: 0.02, maxSeverity: 1 },
+  { minDock: 900, chance: 0.08, maxSeverity: 1 },
+  { minDock: 850, chance: 0.16, maxSeverity: 2 },
+  { minDock: 775, chance: 0.27, maxSeverity: 3 },
+  { minDock: -Infinity, chance: 0.42, maxSeverity: 4 },
+];
+const DOCK_HAZARDS = [
+  { label: "telemetry synchronization error", severity: 1, phases: ["arrival", "departure"] },
+  { label: "contact with debris", severity: 1, phases: ["arrival", "departure"] },
+  { label: "wake dampers fail to engage", severity: 1, phases: ["arrival", "departure"] },
+  { label: "assigned bay blocked by poor parking job", severity: 1, phases: ["arrival"] },
+  { label: "visibility reduced by dust and debris", severity: 1, phases: ["arrival", "departure"] },
+  { label: "traffic stalled for disabled freighter", severity: 2, phases: ["arrival", "departure"] },
+  { label: "construction on pier pylons", severity: 2, phases: ["arrival", "departure"] },
+  { label: "labor dispute at dock", severity: 2, phases: ["arrival", "departure"] },
+  { label: "autocrane out of service", severity: 2, phases: ["arrival"] },
+  { label: "Gauss array not available for launch", severity: 3, phases: ["departure"] },
+  { label: "bay doors fail to open", severity: 3, phases: ["arrival"] },
+  { label: "dock clamp fails to open", severity: 3, phases: ["departure"] },
+  { label: "telemetry synchronization error", severity: 4, phases: ["arrival", "departure"] },
+  { label: "contact with debris", severity: 4, phases: ["arrival", "departure"] },
+  { label: "wake dampers fail to engage", severity: 4, phases: ["arrival", "departure"] },
+];
 const FACTION_HEAT_CAMPAIGN_MIN_DURATION_SECONDS = 180;
 const FACTION_HEAT_CAMPAIGN_MAX_DURATION_SECONDS = 540;
 const FACTION_HEAT_CAMPAIGN_ROLL_INTERVAL_SECONDS = 10;
@@ -305,9 +350,17 @@ const DEFAULT_SPEAKER_STATUS = "on-station";
 const SPEAKER_PROFILES = {
   BASIL: { location: "Dispatch Core", status: "active" },
   BUDDE: { location: "Navigation Layer", status: "active" },
-  [THORNE_NAME]: { location: "UFP Patrol Group", status: DEFAULT_SPEAKER_STATUS },
   [VENN_NAME]: { location: "Blister Trade Lane", status: DEFAULT_SPEAKER_STATUS },
-  "Port Marshal Celia Wren": { location: "Anchor Station Docks", status: DEFAULT_SPEAKER_STATUS },
+  "Port Marshal Celia Wren": { location: "Port Authority (Cat's Eye)", status: DEFAULT_SPEAKER_STATUS },
+  [THORNE_NAME]: { location: "Port Authority (Corkscrew)", status: DEFAULT_SPEAKER_STATUS },
+  "Harbor Prefect Octavia Brindle": { location: "Port Authority (Peltier)", status: DEFAULT_SPEAKER_STATUS },
+  "Dock Adjudicator Terek Halden": { location: "Port Authority (Oxblood)", status: DEFAULT_SPEAKER_STATUS },
+  "Pier Controller Zofia Krail": { location: "Port Authority (Patch)", status: DEFAULT_SPEAKER_STATUS },
+  "Port Factor Sable Orwick": { location: "Port Authority (Onion Skin)", status: DEFAULT_SPEAKER_STATUS },
+  "Berth Warden Kez Rourke": { location: "Port Authority (Shooter)", status: DEFAULT_SPEAKER_STATUS },
+  "Dock Registrar Lysette Vorn": { location: "Port Authority (Sulphide)", status: DEFAULT_SPEAKER_STATUS },
+  "Harbor Officer Bram Caldus": { location: "Port Authority (Clambroth)", status: DEFAULT_SPEAKER_STATUS },
+  "Quay Auditor Odel Quince": { location: "Port Authority (End-of-Day)", status: DEFAULT_SPEAKER_STATUS },
   [ARCWORKS_EXEC_NAME]: { location: "Arcworks Transit Authority", status: DEFAULT_SPEAKER_STATUS },
 };
 const NPC_CAPTAIN_FACTIONS = {
@@ -398,6 +451,7 @@ const state = {
   operatingExpenseAccrued: 0,
   operatingExpenseWindowStartTick: 0,
   trafficLocks: {},
+  dockConditions: {},
 };
 
 function isPlayerBankrupt() {
@@ -433,7 +487,154 @@ function applyMapModel(mapModel) {
   nodes = mapModel.nodes;
   edges = mapModel.edges;
   adjacency = mapModel.adjacency;
+  syncDockConditionsToActiveLocations();
   return true;
+}
+
+function ensureDockCondition(nodeId) {
+  if (!nodeId || !nodes[nodeId]) return null;
+  if (!Number.isFinite(state.dockConditions[nodeId])) {
+    state.dockConditions[nodeId] = DOCK_CONDITION_INITIAL_VALUE;
+  }
+  return state.dockConditions[nodeId];
+}
+
+function syncDockConditionsToActiveLocations() {
+  Object.keys(nodes || {}).forEach((nodeId) => ensureDockCondition(nodeId));
+}
+
+function adjustDockCondition(nodeId, amount) {
+  const current = ensureDockCondition(nodeId);
+  if (!Number.isFinite(current)) return null;
+  state.dockConditions[nodeId] = current + amount;
+  return state.dockConditions[nodeId];
+}
+
+function recordDockArrival(nodeId) {
+  return adjustDockCondition(nodeId, -DOCK_CONDITION_ARRIVAL_DECREMENT);
+}
+
+function recordDockDeparture(nodeId) {
+  return adjustDockCondition(nodeId, -DOCK_CONDITION_DEPARTURE_DECREMENT);
+}
+
+function portAuthorityMoonForName(name) {
+  return Object.entries(PORT_AUTHORITY_BY_MOON).find(([, authorityName]) => authorityName === name)?.[0] || null;
+}
+
+function portAuthorityForNode(nodeId) {
+  const moonName = nodes[nodeId]?.moonName || moonForNode(nodeId)?.name;
+  return moonName ? PORT_AUTHORITY_BY_MOON[moonName] || null : null;
+}
+
+function dockHazardRollProfile(dockValue) {
+  return DOCK_HAZARD_ROLLS.find((profile) => dockValue >= profile.minDock) || DOCK_HAZARD_ROLLS[DOCK_HAZARD_ROLLS.length - 1];
+}
+
+function dockHazardRiskLabel(dockValue) {
+  const profile = dockHazardRollProfile(dockValue);
+  return `${Math.round(profile.chance * 100)}% up to severity ${profile.maxSeverity}`;
+}
+
+function randomDockHazard(nodeId, phase) {
+  const dockValue = ensureDockCondition(nodeId);
+  if (!Number.isFinite(dockValue)) return null;
+  const profile = dockHazardRollProfile(dockValue);
+  if (Math.random() >= profile.chance) return null;
+  const candidates = DOCK_HAZARDS.filter((hazard) => (hazard.phases || []).includes(phase) && hazard.severity <= profile.maxSeverity);
+  if (!candidates.length) return null;
+  const severityFloor = Math.max(1, profile.maxSeverity - 1);
+  const likely = candidates.filter((hazard) => hazard.severity >= severityFloor);
+  return (likely.length ? likely : candidates)[Math.floor(Math.random() * (likely.length ? likely.length : candidates.length))];
+}
+
+function dockHazardDelaySeconds(hazard) {
+  if (!hazard) return 0;
+  return { 1: 0, 2: 60, 3: 90, 4: 180 }[hazard.severity] || 0;
+}
+
+function portAuthorityShipCallsign(ship) {
+  return playerShipCallsign(ship).replace(/^\S+\s+/, "");
+}
+
+function dockHazardReason(hazard, phase) {
+  const label = String(hazard?.label || "local dock hazard").toLowerCase();
+  if (label.includes("poor parking")) return "There's another ship badly parked in front of your assigned berth";
+  if (label.includes("debris")) return phase === "departure" ? "debris removal is active on your launch vector" : "debris removal is active in the final approach corridor";
+  if (label.includes("bay doors")) return "bay doors are failing to open on your assigned berth";
+  if (label.includes("dock clamp")) return "your dock clamp is failing to open on the launch checklist";
+  if (label.includes("freighter")) return "traffic is stalled around a disabled freighter";
+  if (label.includes("pylons")) return "construction crews are still on the pier pylons";
+  if (label.includes("labor")) return "a dock labor dispute is blocking the crew board";
+  if (label.includes("autocrane")) return "the assigned autocrane is out of service";
+  if (label.includes("gauss")) return "the Gauss launch array is not available";
+  if (label.includes("telemetry")) return "local telemetry is not synchronized";
+  if (label.includes("wake dampers")) return "wake dampers are not engaging on schedule";
+  if (label.includes("visibility")) return "visibility is reduced by dust and debris";
+  return `local control reports ${hazard?.label || "a docking hazard"}`;
+}
+
+function portAuthorityHazardAnnouncement(ship, nodeId, phase, hazard, delaySeconds = dockHazardDelaySeconds(hazard)) {
+  const severityLabel = DOCK_HAZARD_SEVERITY_LABELS[hazard.severity] || `severity ${hazard.severity}`;
+  const call = portAuthorityShipCallsign(ship);
+  const reason = dockHazardReason(hazard, phase);
+  if (delaySeconds > 0) {
+    if (phase === "departure") {
+      return `Negative, ${call}. Hold for ${delaySeconds}s. ${reason}. Stand by for launch clearance.`;
+    }
+    return `Negative, ${call}. Hold pattern for ${delaySeconds}s. ${reason}. Stand by for docking clearance.`;
+  }
+  return `${call}, advisory: ${reason}. Dock hazard ${severityLabel}; continue with caution.`;
+}
+
+function recordPlayerDockHazard(ship, nodeId, phase, hazardOverride = null) {
+  const hazard = hazardOverride || randomDockHazard(nodeId, phase);
+  if (!hazard) return null;
+  const severityLabel = DOCK_HAZARD_SEVERITY_LABELS[hazard.severity] || `severity ${hazard.severity}`;
+  const text = `Dock hazard (${phase}, ${severityLabel}): ${hazard.label} at ${nodeLabel(nodeId)}.`;
+  ship.travelPlan = ship.travelPlan || {};
+  ship.travelPlan.hazards = Array.isArray(ship.travelPlan.hazards) ? ship.travelPlan.hazards : [];
+  ship.travelPlan.hazards.push(text);
+  const authorityName = portAuthorityForNode(nodeId);
+  const lineType = hazard.severity >= 3 ? "alert" : authorityName ? speakerMessageType(authorityName) : "sys";
+  const announcement = portAuthorityHazardAnnouncement(ship, nodeId, phase, hazard);
+  if (authorityName) {
+    logLine(`${authorityName} ${speakerContext(authorityName)}: ${announcement}`, lineType);
+  } else {
+    logLine(`${formatShipId(ship.id)} ${text}`, lineType);
+  }
+  return hazard;
+}
+
+function recordPlayerDockArrival(ship, nodeId) {
+  const value = recordDockArrival(nodeId);
+  if (!ship.travelPlan?.arrivalHazardRolled) recordPlayerDockHazard(ship, nodeId, "arrival");
+  return value;
+}
+
+function recordPlayerDockDeparture(ship, nodeId, hazardOverride = null) {
+  const value = recordDockDeparture(nodeId);
+  if (hazardOverride) recordPlayerDockHazard(ship, nodeId, "departure", hazardOverride);
+  else if (!ship.travelPlan?.departureHazardRolled) {
+    if (ship.travelPlan) ship.travelPlan.departureHazardRolled = true;
+    recordPlayerDockHazard(ship, nodeId, "departure");
+  }
+  return value;
+}
+
+
+function dockDebugLines() {
+  syncDockConditionsToActiveLocations();
+  const entries = Object.keys(nodes || {})
+    .map((nodeId) => ({ nodeId, value: ensureDockCondition(nodeId) }))
+    .sort((a, b) => nodeLabel(a.nodeId).localeCompare(nodeLabel(b.nodeId)));
+  if (!entries.length) return ["dbDock: no locations available."];
+  return [
+    "dbDock: local dock condition by location",
+    ...entries.map((entry) => `${nodeLabel(entry.nodeId)} (${entry.nodeId}): dock=${entry.value} | hazard risk ${dockHazardRiskLabel(entry.value)}`),
+    "dbDock hazard severity ranking: 1 minor, 2 moderate, 3 serious, 4 catastrophic.",
+    `dbDock hazards: ${DOCK_HAZARDS.map((hazard) => `${hazard.severity}=${hazard.label} [${(hazard.phases || []).join("/")}]`).join(" | ")}`,
+  ];
 }
 
 function buildCanonicalTutorialMap(mapData) {
@@ -624,6 +825,9 @@ function speakerContext(name, statusOverride) {
 
   const ambientNpc = (state.civilianNpcs || []).find((npc) => npc.captainName === name);
   if (ambientNpc) return formatNpcShipContext(ambientNpc, statusOverride);
+
+  const portAuthorityMoon = portAuthorityMoonForName(name);
+  if (portAuthorityMoon) return `[Port Authority (${portAuthorityMoon})]`;
 
   const contactProfile = CONTACT_PROFILES[name];
   if (contactProfile?.nodeId && nodes[contactProfile.nodeId]) {
@@ -1107,6 +1311,8 @@ const NpcController = createNpcController({
   onConflictFire: ({ result, collateral, campaignCombat }) => {
     applyConflictFireHeat(result, collateral, { campaignCombat });
   },
+  onShipArrivedAtLocation: recordDockArrival,
+  onShipDepartedFromLocation: recordDockDeparture,
 });
 
 function moonForNode(nodeId) {
@@ -2170,13 +2376,30 @@ function scheduleFinalApproachDockingCall(ship, {
   const sameMoonOutbound = uplink + departureOffset + Math.min(sameMoonCallDelay, Math.max(0, transitTime - 1));
   const crossMoonOutbound = uplink + departureOffset + Math.max(0, transitTime - preArrivalLead);
   const shipCallAt = sameMoonTransit ? sameMoonOutbound : crossMoonOutbound;
+  const approachMessageDelay = shipCallAt + oneWaySignalToNode(destinationNodeId);
   scheduleCharacterMessage(
-    shipCallAt + oneWaySignalToNode(destinationNodeId),
+    approachMessageDelay,
     captain,
     pickBluFreightApproachLine(captain, nodeLabel(destinationNodeId)),
     "arriving",
     "comms"
   );
+  const authorityName = portAuthorityForNode(destinationNodeId);
+  if (authorityName) {
+    scheduleMessage(approachMessageDelay + 1, () => {
+      const liveShip = state.ships.find((entry) => entry.id === ship.id);
+      if (!liveShip || shipDestroyed(liveShip) || liveShip.destination !== destinationNodeId || liveShip.status !== "enroute") return null;
+      liveShip.travelPlan = liveShip.travelPlan || {};
+      if (liveShip.travelPlan.arrivalHazardRolled) return null;
+      liveShip.travelPlan.arrivalHazardRolled = true;
+      const hazard = randomDockHazard(destinationNodeId, "arrival");
+      if (!hazard) return null;
+      recordPlayerDockHazard(liveShip, destinationNodeId, "arrival", hazard);
+      const delaySeconds = dockHazardDelaySeconds(hazard);
+      if (delaySeconds > 0) liveShip.busyUntil += delaySeconds;
+      return null;
+    }, speakerMessageType(authorityName));
+  }
 }
 
 
@@ -2190,7 +2413,12 @@ function applyTrafficControlLock(nodeId, seconds, reason) {
   const until = state.tick + seconds;
   const current = state.trafficLocks[nodeId] || 0;
   state.trafficLocks[nodeId] = Math.max(current, until);
-  logLine(`Traffic control at ${nodeLabel(nodeId)}: ${reason} (${seconds}s hold).`, "alert");
+  const authorityName = portAuthorityForNode(nodeId);
+  if (authorityName) {
+    logLine(`${authorityName} ${speakerContext(authorityName)}: Traffic hold active at ${nodeLabel(nodeId)} for ${seconds}s: ${reason}.`, "alert");
+  } else {
+    logLine(`Traffic control at ${nodeLabel(nodeId)}: ${reason} (${seconds}s hold).`, "alert");
+  }
 }
 
 function trafficLockRemaining(nodeId) {
@@ -2495,6 +2723,7 @@ function recallShip(shipId) {
     damage: "None reported",
     netProceeds: fuelBillingActive() ? -recallFuel : 0,
   });
+  if (ship.status === "enroute") recordPlayerDockArrival(ship, recallNodeId);
   ship.status = "idle";
   ship.at = recallNodeId;
   ship.destination = undefined;
@@ -2582,7 +2811,45 @@ function updateSimulation() {
       }
     }
     if (ship.status === "tasked" && state.tick >= ship.departAt) {
+      const departureHold = trafficLockRemaining(ship.at);
+      if (departureHold > 0) {
+        if (!ship.departureTrafficHoldNotified) {
+          const authorityName = portAuthorityForNode(ship.at);
+          const holdSeconds = Math.max(1, departureHold);
+          if (authorityName) {
+            scheduleMessage(oneWaySignalToNode(ship.at), `${authorityName} ${speakerContext(authorityName)}: Negative, ${portAuthorityShipCallsign(ship)}. Hold for ${holdSeconds}s. Debris removal is active on your launch vector. Stand by for clearance.`, "alert");
+          } else {
+            scheduleMessage(oneWaySignalToNode(ship.at), `Port Control [${nodeLabel(ship.at)}]: ${formatShipId(ship.id)}, hold for ${holdSeconds}s while the launch vector is cleared.`, "alert");
+          }
+          ship.departureTrafficHoldNotified = true;
+        }
+        return;
+      }
+      ship.departureTrafficHoldNotified = false;
+      let departureHazard = null;
+      if (!ship.travelPlan?.departureHazardRolled) {
+        if (ship.travelPlan) ship.travelPlan.departureHazardRolled = true;
+        departureHazard = randomDockHazard(ship.at, "departure");
+        const hazardDelay = dockHazardDelaySeconds(departureHazard);
+        if (hazardDelay > 0) {
+          recordPlayerDockHazard(ship, ship.at, "departure", departureHazard);
+          ship.departAt += hazardDelay;
+          return;
+        }
+      }
+      recordPlayerDockDeparture(ship, ship.at, departureHazard);
       ship.status = "enroute";
+    }
+    if (ship.status === "enroute" && ship.travelPlan?.mode === "contract" && !ship.travelPlan.firstLegDockRecorded) {
+      const firstLegTransit = Number.isFinite(ship.travelPlan.firstLegTransit) ? ship.travelPlan.firstLegTransit : 0;
+      const firstLegArrivalTick = (ship.departAt || state.tick) + firstLegTransit;
+      if (ship.travelPlan.firstLegTo && ship.travelPlan.firstLegFrom !== ship.travelPlan.firstLegTo && state.tick >= firstLegArrivalTick && firstLegArrivalTick < ship.busyUntil) {
+        recordPlayerDockArrival(ship, ship.travelPlan.firstLegTo);
+        if ((ship.travelPlan.secondLegTransit || 0) > 0) recordPlayerDockDeparture(ship, ship.travelPlan.firstLegTo);
+        ship.travelPlan.firstLegDockRecorded = true;
+      } else if (state.tick >= firstLegArrivalTick) {
+        ship.travelPlan.firstLegDockRecorded = true;
+      }
     }
     if (ship.status === "enroute" && state.tick >= ship.busyUntil) {
       const arrivalNodeId = ship.destination;
@@ -2591,7 +2858,11 @@ function updateSimulation() {
       if (arrivalLock > 0) {
         if (isStationNode(arrivalNodeId) && ship.faction === "blufreight" && !ship.trafficHoldNotified) {
           const holdSeconds = Math.max(1, arrivalLock);
-          scheduleMessage(returnSignal, `Port Control [${nodeLabel(arrivalNodeId)}]: ${formatShipId(ship.id)}, hold short of final docking corridor. Delay in effect for approximately ${holdSeconds}s while traffic hazards are cleared.`, "comms");
+          const authorityName = portAuthorityForNode(arrivalNodeId);
+          const message = authorityName
+            ? `${authorityName} ${speakerContext(authorityName)}: Negative, ${portAuthorityShipCallsign(ship)}. Hold pattern for ${holdSeconds}s. Debris removal is active in the final docking corridor. Stand by for clearance.`
+            : `Port Control [${nodeLabel(arrivalNodeId)}]: ${formatShipId(ship.id)}, hold short of final docking corridor. Delay in effect for approximately ${holdSeconds}s while traffic hazards are cleared.`;
+          scheduleMessage(returnSignal, message, authorityName ? "alert" : "comms");
           ship.trafficHoldNotified = true;
         }
         ship.busyUntil += 1;
@@ -2613,6 +2884,7 @@ function updateSimulation() {
           }, "sys");
         }
       }
+      recordPlayerDockArrival(ship, arrivalNodeId);
       ship.at = arrivalNodeId;
       ship.status = "arrived_pending_report";
       ship.departAt = 0;
@@ -2746,6 +3018,7 @@ commandRuntime = createCommandRuntime({
   npcConflictDebugLines: () => NpcController.getConflictDebugLines(),
   bumpNpcConflictStress: (index, amount) => NpcController.bumpConflictStress(index, amount),
   factionHeatDebugLines,
+  dockDebugLines,
   warmFactionHeat: debugWarmFactionHeat,
   launchFactionCampaign: debugLaunchFactionCampaign,
   debugKillPlayerShip,
@@ -2787,7 +3060,9 @@ async function init() {
     };
     edges = [["anchor_station", "refinery", 6], ["refinery", "indigo_station", 7], ["anchor_station", "indigo_station", 8]];
     adjacency = buildGraph(nodes, edges);
+    syncDockConditionsToActiveLocations();
   }
+  syncDockConditionsToActiveLocations();
   fillContractBoard({ forceNewTarget: true });
   state.selection.pending = "await_ship";
   basilInform("Dispatch online. I've sent operating instructions to your inbox because management has asked me to stop spamming the console with monologues.", "basil");
